@@ -58,8 +58,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw ('앱 내 업데이트 검사 실패: ' + $scenario) }
           }
           $caseIndex = 0
-          foreach ($entry in @('GunsuSchedule.exe', '군수실 일정 관리.exe', '아버지 일정 (최종).exe')) {
-            foreach ($label in @('군수실 일정 관리.lnk', '아버지 일정.lnk')) {
+          foreach ($entry in @('GunsuSchedule.exe', '군수실 일정 관리.exe', '업무 일정 (최종).exe')) {
+            foreach ($label in @('군수실 일정 관리.lnk', '업무 일정.lnk')) {
               $caseIndex++
               python -X utf8 tools/verify_in_app_update.py --previous-exe (Join-Path $legacy 'GunsuSchedule.exe') --current-exe '.\dist\군수실 일정 관리 설치.exe' --root (Join-Path $env:RUNNER_TEMP ('gunsu-update-rename-' + $caseIndex)) --scenario valid --entry-name $entry --shortcut-name $label
               if ($LASTEXITCODE -ne 0) { throw ('이름 변경 이전 검사 실패: ' + $caseIndex) }

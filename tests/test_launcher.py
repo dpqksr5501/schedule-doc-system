@@ -98,11 +98,11 @@ class LauncherTests(unittest.TestCase):
     def test_renamed_exes_and_shortcuts_converge_to_one_preserved_label(self):
         old = self.executable('2.1.3', b'MZ-old-release')
         entries = []
-        for name in ('GunsuSchedule.exe', '군수실 일정 관리.exe', '아버지 일정 (최종).exe'):
+        for name in ('GunsuSchedule.exe', '군수실 일정 관리.exe', '업무 일정 (최종).exe'):
             path = self.paths.desktop / name
             atomic_copy(old['executable'], path)
             entries.append(path)
-        labels = ['아버지 일정.lnk', '업무용 바로가기.lnk']
+        labels = ['업무 일정.lnk', '업무용 바로가기.lnk']
         for index, name in enumerate(labels):
             desktop_entries.write_shortcut(self.paths.desktop / name, entries[index])
         unrelated = self.paths.desktop / '관계없는 프로그램.exe'
