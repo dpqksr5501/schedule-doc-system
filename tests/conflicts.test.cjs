@@ -12,7 +12,7 @@ function scenario({candidate = event('new'), existing = [event('old', {place: 'ë
   }]));
   const calls = {confirm: [], commits: 0, errors: [], editing: []};
   const context = {
-    C, draft: structuredClone(candidate), savingEvent: false, working: false, writing: false, readOnly: false,
+    C, quickDraftId: null, draft: structuredClone(candidate), savingEvent: false, working: false, writing: false, readOnly: false,
     state: {...C.empty(), events: structuredClone(existing)}, selected: candidate.date,
     $: id => elements.get(id), readDraft: () => structuredClone(candidate), updateControls() {},
     confirmAction: async (...args) => { calls.confirm.push(args); return confirm(...args); },

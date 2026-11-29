@@ -14,7 +14,7 @@ import time
 import uuid
 from app_info import APP_NAME, VERSION
 from app_paths import AppPaths, resource_dir
-from schedule_domain import parse_snapshot, timestamp, validate_snapshot
+from schedule_domain import MAX_BYTES, UnsupportedSchemaError, empty_snapshot, parse_snapshot, timestamp, today
 from storage import SnapshotStore, atomic_bytes, encode
 from document_engine import document_model, generate_document
 from document_layout import build_plan
@@ -33,26 +33,34 @@ class DesktopApi:
         self._busy = False
         self._output_error = ''
         self._installed = None
+        self._ready_result = None
         self._update_token = None
         self._last_output = None
         self._editing = False
         self._allow_close = False
         try:
             self._ensure_output()
+            self._prepare_manuals()
         except OSError as error:
-            self._output_error = '바탕화면 출력 폴더를 만들지 못했습니다. 폴더 권한을 확인해 주세요. ' + str(error)
+            self._output_error = '출력 폴더 또는 사용 안내를 준비하지 못했습니다. ' + str(error)
 
     def _ensure_output(self):
         self._paths.ensure_output()
+
+    def _prepare_manuals(self):
+        def refresh(name, content):
+            path = self._paths.output / name
+            if not path.is_file() or path.read_bytes() != content:
+                atomic_bytes(path, content)
         manual = (resource_dir() / 'assets' / 'manual.html').read_text(encoding='utf-8')
         manual = manual.replace('{{OUTPUT_PATH}}', html.escape(str(self._paths.output)))
         manual = manual.replace('{{DATA_PATH}}', html.escape(str(self._paths.data)))
         manual = manual.replace('{{APP_PATH}}', html.escape(str(self._paths.installation)))
-        atomic_bytes(self._paths.output / '먼저_읽어주세요.html', manual.encode('utf-8'))
+        refresh('먼저_읽어주세요.html', manual.encode('utf-8'))
         plain = (resource_dir() / '사용설명서.txt').read_text(encoding='utf-8-sig')
-        atomic_bytes(self._paths.output / '사용설명서.txt', plain.encode('utf-8-sig'))
+        refresh('사용설명서.txt', plain.encode('utf-8-sig'))
         quick = (resource_dir() / '처음사용_5분안내.html').read_bytes()
-        atomic_bytes(self._paths.output / '처음사용_5분안내.html', quick)
+        refresh('처음사용_5분안내.html', quick)
 
     def _failure(self, error):
         logging.exception('Desktop operation failed')
@@ -66,18 +74,42 @@ class DesktopApi:
             result['snapshot'] = self._store.load()
             result['recovery'] = self._store.recovery
         except Exception as error:
-            from schedule_domain import empty_snapshot
-            result.update(snapshot=empty_snapshot(), readOnly=True, recoveryError=str(error))
+            kind = 'version' if isinstance(error, UnsupportedSchemaError) else 'access' if isinstance(error, OSError) else 'restore'
+            result.update(snapshot=empty_snapshot(), readOnly=True, recoveryKind=kind, recoveryError=str(error))
         failure = self._paths.updates / 'last_failure.txt'
-        if failure.exists() and not self._update_token:
-            result['updateWarning'] = failure.read_text(encoding='utf-8')
+        if not self._update_token:
+            try:
+                with failure.open(encoding='utf-8') as stream:
+                    result['updateWarning'] = stream.read(2000)
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeError):
+                logging.warning('Previous update message is unreadable')
         return result
 
     def ready(self):
+        with self._lock:
+            if self._ready_result is not None:
+                return self._ready_result
+            result = self._activate_ready()
+            if self._installed is not None and result['success']:
+                self._ready_result = result
+            return result
+
+    def _activate_ready(self):
         try:
             if self._installed is not None and self.bootstrap()['readOnly']:
                 raise ValueError('새 버전에서 일정 데이터를 읽지 못해 기존 바로가기를 유지합니다.')
+            previous_version = None
             if self._installed is not None:
+                try:
+                    from launch_registry import read_record
+                    record = read_record(self._paths)
+                    previous_version = record.get('version')
+                    if previous_version == VERSION:
+                        previous_version = (record.get('previous') or {}).get('version')
+                except (OSError, ValueError, AttributeError):
+                    pass
                 installation.activate(self._paths, self._installed, token=self._update_token)
             if self._update_token:
                 atomic_bytes(self._paths.updates / (self._update_token + '.ready'), b'ready')
@@ -94,7 +126,13 @@ class DesktopApi:
                         env=independent_environment(), creationflags=subprocess.CREATE_NO_WINDOW)
                 except OSError:
                     logging.warning('Legacy desktop entry archive could not start', exc_info=True)
-            return {'success': True, 'automaticUpdate': bool(getattr(sys, 'frozen', False)
+            receipt = []
+            if self._installed is not None:
+                try:
+                    receipt = updater.release_receipt(self._paths, previous_version)
+                except (OSError, ValueError):
+                    logging.warning('Update history unavailable', exc_info=True)
+            return {'success': True, 'receipt': receipt, 'automaticUpdate': bool(getattr(sys, 'frozen', False)
                     and not self._update_token and not getattr(self, '_test_mode', False)
                     and not (self._paths.updates / 'last_failure.txt').exists())}
         except Exception as error:
@@ -131,18 +169,45 @@ class DesktopApi:
 
     def backup_data(self):
         try:
-            self._ensure_output()
             snapshot = self._store.load()
             path = self._paths.output / '데이터백업' / ('일정데이터_' + self._stamp() + '.json')
             atomic_bytes(path, encode(snapshot))
-            self._last_output = path
             self._show_file(path)
             return {'success': True, 'path': str(path), 'message': '일정과 업무 메모를 함께 백업했습니다.'}
         except Exception as error:
             return self._failure(error)
 
     def list_backups(self):
-        return {'success': True, 'items': self._store.list_backups()}
+        try:
+            path = self._paths.database
+            return {'success': True, 'items': self._store.list_backups(), 'limitBytes': MAX_BYTES,
+                    'usedBytes': path.stat().st_size if path.is_file() else 0}
+        except OSError as error:
+            return self._failure(error)
+
+    def archive_year(self, year, expected_revision):
+        try:
+            if type(year) is not int or not 1900 <= year < int(today()[:4]):
+                raise ValueError('지난 연도를 선택해 주세요.')
+            with self._lock:
+                current = self._store.load()
+                if self._busy or current['revision'] != expected_revision:
+                    raise ValueError('일정이 변경되었거나 다른 작업이 진행 중입니다. 다시 확인해 주세요.')
+                archive = {**current}
+                for key in ('events', 'deletedEvents'):
+                    archive[key] = [e for e in current[key] if int(e['date'][:4]) == year]
+                    current[key] = [e for e in current[key] if int(e['date'][:4]) != year]
+                if not (archive['events'] or archive['deletedEvents']):
+                    raise ValueError('보관할 일정이 없습니다.')
+                folder = self._paths.output / '데이터백업'
+                path = folder / f'{year}년_일정보관_{self._stamp()}.json'
+                atomic_bytes(path, encode(archive))
+                if parse_snapshot(path.read_text('utf-8')) != archive:
+                    raise ValueError('연도별 백업을 확인하지 못했습니다. 일정을 유지합니다.')
+                snapshot = self._store.save(current, expected_revision)
+            return {'success': True, 'snapshot': snapshot, 'path': str(path)}
+        except Exception as error:
+            return self._failure(error)
 
     def get_backup(self, identifier):
         try:
@@ -160,13 +225,13 @@ class DesktopApi:
     def export_document(self, request, file_format='hwp'):
         if not self._lock.acquire(blocking=False):
             return {'success': False, 'message': '다른 저장 작업이 진행 중입니다.'}
+        if self._busy:
+            self._lock.release()
+            return {'success': False, 'message': '다른 작업이 진행 중입니다.'}
+        self._busy = True
         try:
-            if self._busy:
-                raise ValueError('이미 문서를 저장하고 있습니다.')
-            self._busy = True
             if file_format not in ('hwpx', 'hwp'):
                 raise ValueError('출력 파일 형식이 올바르지 않습니다.')
-            self._ensure_output()
             model = document_model(self._store.load(), request)
             folder = {'daily': '일일일정', 'weekly': '주간일정', 'monthly': '월간일정'}[model['view']]
             filename = folder + '_' + model['start'] + '_' + self._stamp() + '.hwpx'
@@ -213,7 +278,6 @@ class DesktopApi:
 
     def export_csv(self):
         try:
-            self._ensure_output()
             stream = io.StringIO(newline='')
             writer = csv.writer(stream)
             writer.writerow(['일자', '시작', '종료', '행사명', '장소', '주관부서', '참석 구분', '중요도', '상태'])
@@ -225,7 +289,6 @@ class DesktopApi:
                 writer.writerow(["'" + v if v.lstrip().startswith(('=', '+', '-', '@')) else v for v in values])
             path = self._paths.output / ('전체일정_' + self._stamp() + '.csv')
             atomic_bytes(path, stream.getvalue().encode('utf-8-sig'))
-            self._last_output = path
             self._show_file(path)
             return {'success': True, 'path': str(path), 'message': '전체 일정 목록을 저장했습니다. 내부 메모는 포함하지 않았습니다.'}
         except Exception as error:
@@ -249,6 +312,8 @@ class DesktopApi:
     def open_manual(self):
         try:
             self._ensure_output()
+            if not (self._paths.output / '먼저_읽어주세요.html').is_file():
+                self._prepare_manuals()
             if os.name == 'nt':
                 os.startfile(self._paths.output / '먼저_읽어주세요.html')
             return {'success': True}
@@ -257,6 +322,29 @@ class DesktopApi:
 
     def check_update(self):
         return updater.check_for_updates()
+
+    def open_release_page(self):
+        try:
+            os.startfile(updater.RELEASE_PAGE)
+            return {'success': True}
+        except OSError as error:
+            return self._failure(error)
+
+    def release_history(self):
+        try:
+            return {'success': True, 'notes': updater.release_history()}
+        except (OSError, ValueError) as error:
+            return self._failure(error)
+
+    def acknowledge_update(self):
+        try:
+            with self._lock:
+                atomic_bytes(self._paths.updates / 'seen-version.txt', VERSION.encode())
+                if self._ready_result is not None:
+                    self._ready_result['receipt'] = []
+            return {'success': True}
+        except OSError as error:
+            return self._failure(error)
 
     def apply_update(self):
         with self._lock:

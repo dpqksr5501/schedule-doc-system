@@ -33,3 +33,4 @@ dialog{border:1px solid #d0dce5;border-radius:14px;padding:0;color:var(--ink);wi
 .context-hint p{font-size:15px;line-height:1.7;margin:0 0 10px}.context-hint>div{display:flex;gap:8px;flex-wrap:wrap}
 .large-text .guide-steps strong,.large-text .guide-steps p,.large-text .guide-tip,.large-text .context-hint p{font-size:17px}
 @media(max-width:850px){.guide-steps{grid-template-columns:1fr;gap:12px}.guide-steps p{margin-left:30px}.usage-guide summary>span{display:block;margin:6px 0 0 20px}}
+.release-note, #updateResult { white-space: pre-wrap; overflow-wrap: anywhere; }

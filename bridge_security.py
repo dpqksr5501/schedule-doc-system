@@ -9,7 +9,7 @@ import re
 API_METHODS = ('bootstrap', 'ready', 'save_persistent_data', 'restore_data', 'preview_restore',
                'backup_data', 'list_backups', 'get_backup', 'preview_document', 'export_document', 'export_csv',
                'open_export_folder', 'open_last_output', 'open_manual', 'check_update',
-               'apply_update', 'set_editing')
+               'apply_update', 'set_editing', 'archive_year', 'release_history', 'acknowledge_update', 'open_release_page')
 
 
 def guard_dispatch(original):

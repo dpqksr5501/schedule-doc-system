@@ -101,11 +101,12 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
         status = legacy.monitor_update(paths, token)
     else:
         # Exercise the new, actual frozen launcher's update handoff in isolation.
-        archive = CArchiveReader(str(current))
-        for name in ('GunsuLauncher.exe', 'launcher-manifest.json'):
-            destination = paths.installation / 'launcher' / ('manifest.json' if name.endswith('.json') else name)
-            key = next(k for k in archive.toc if k.replace('\\', '/') == 'assets/launcher/' + name)
-            atomic_bytes(destination, archive.extract(key))
+        if not (paths.installation / 'launcher' / 'GunsuLauncher.exe').exists():
+            archive = CArchiveReader(str(current))
+            for name in ('GunsuLauncher.exe', 'launcher-manifest.json'):
+                destination = paths.installation / 'launcher' / ('manifest.json' if name.endswith('.json') else name)
+                key = next(k for k in archive.toc if k.replace('\\', '/') == 'assets/launcher/' + name)
+                atomic_bytes(destination, archive.extract(key))
         old_active['sha256'] = digest(old_active['executable'])
         atomic_bytes(paths.installation / 'active.json', json.dumps(old_active).encode())
         old_record = (paths.installation / 'active.json').read_bytes()
@@ -134,6 +135,7 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
             time.sleep(.1)
         report = json.loads((root / 'ui-smoke-result.json').read_text('utf-8'))
         assert report['success'] and report['activationVerified'] and report['version'] == VERSION
+        assert report['receiptShown'] and VERSION in report['receiptVersions']
         if scenario == 'valid':
             assert paths.database.read_bytes() == original_data, 'Existing data changed'
             assert report['snapshot'] == parse_snapshot(original_data.decode('utf-8-sig')), 'Loaded schedule or memo differs'
@@ -161,6 +163,7 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
             time.sleep(.2)
         reopened = json.loads((root / 'ui-smoke-result.json').read_text('utf-8'))
         assert reopened['success'] and reopened['installedLaunch'] and reopened['version'] == VERSION
+        assert not reopened['receiptVersions'], 'Acknowledged receipt appeared again'
         assert json.loads((root / 'launcher-result.json').read_text('utf-8'))['selectedVersion'] == VERSION
         # Rename the surviving shortcut again: the app must keep it without creating another icon.
         renamed_again = paths.desktop / '사용자가 다시 바꾼 이름.lnk'

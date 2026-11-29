@@ -249,6 +249,81 @@ class IsolatedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.read_backup(bad)
 
+    def test_locked_primary_never_rolls_back(self):
+        saved = self.saved()
+        latest = self.store.save(saved, 1)
+        fresh = SnapshotStore(self.paths)
+        with patch.object(fresh, '_read', side_effect=PermissionError('locked')) as read:
+            with self.assertRaises(PermissionError):
+                fresh.load()
+            self.assertEqual([call.args[0] for call in read.call_args_list], [self.paths.database] * 3)
+        self.assertEqual(fresh.load(), latest)
+        self.assertIsNone(fresh.recovery)
+
+    def test_failed_final_restore_preserves_recovery_across_restart(self):
+        from storage import atomic_replace
+        self.paths.database.write_bytes(b'corrupt')
+        def replace(source, target):
+            if target == self.paths.database:
+                raise OSError('storage full')
+            return atomic_replace(source, target)
+        replacement = dict(empty_snapshot(), events=[event()])
+        with patch('storage.atomic_replace', side_effect=replace), self.assertRaises(OSError):
+            self.store.import_snapshot(replacement, 0)
+        restarted = SnapshotStore(self.paths)
+        with self.assertRaises(ValueError):
+            restarted.load()
+        self.assertEqual(restarted.import_snapshot(replacement, 0)['events'], replacement['events'])
+
+    def test_backup_menu_only_reads_contents_on_selection(self):
+        saved = self.saved()
+        self.store.save(saved, 1)
+        old = self.paths.backups / ('snapshot-000000000000-' + 'a' * 32 + '.json')
+        old.write_bytes(encode(empty_snapshot()))
+        with patch.object(self.store, '_read', side_effect=AssertionError('unexpected backup read')):
+            items = self.store.list_backups()
+        self.assertEqual([item['count'] for item in items], [1, None])
+        self.assertEqual(self.store.read_backup(old.name), empty_snapshot())
+
+    def test_manual_failure_and_backup_do_not_affect_document(self):
+        with patch.object(DesktopApi, '_prepare_manuals', side_effect=PermissionError('locked')):
+            api = DesktopApi(self.paths)
+        self.paths.updates.mkdir(parents=True)
+        (self.paths.updates / 'last_failure.txt').write_bytes(b'\xff')
+        self.assertFalse(api.bootstrap()['readOnly'])
+        with patch.object(api, '_show_file') as show:
+            document = api.export_document({'view': 'daily', 'date': '2026-10-02'}, 'hwpx')
+            self.assertTrue(document['success'])
+            self.assertTrue(api.backup_data()['success'])
+            self.assertTrue(api.export_csv()['success'])
+            self.assertTrue(api.open_last_output()['success'])
+            show.assert_called_with(Path(document['path']))
+        api._busy = True
+        self.assertFalse(api.export_document({}, 'hwpx')['success'])
+        self.assertTrue(api._busy)
+
+    def test_year_archive_verified_before_removal(self):
+        api = DesktopApi(self.paths)
+        previous = event('archived')
+        previous['date'] = '2020-05-10'
+        recent = event('recent')
+        api._store.save(dict(empty_snapshot(), events=[previous, recent]), 0)
+        with patch('main.atomic_bytes', side_effect=OSError('full')), self.assertLogs(level='ERROR'):
+            self.assertFalse(api.archive_year(2020, 1)['success'])
+        self.assertEqual(len(api._store.load()['events']), 2)
+        result = api.archive_year(2020, 1)
+        self.assertTrue(result['success'])
+        self.assertEqual(result['snapshot']['events'], [recent])
+        self.assertEqual(parse_snapshot(Path(result['path']).read_text('utf-8'))['events'], [previous])
+
+    def test_upgrade_receipt_survives_restart_until_acknowledged(self):
+        from app_info import VERSION
+        notes = updater.release_receipt(self.paths, '2.2.1')
+        self.assertEqual([item['version'] for item in notes], [VERSION, '2.2.2'])
+        self.assertEqual(updater.release_receipt(self.paths, None), notes)
+        self.assertTrue(DesktopApi(self.paths).acknowledge_update()['success'])
+        self.assertEqual(updater.release_receipt(self.paths, '2.2.1'), [])
+
     def test_output_tree_manual_and_restart(self):
         api = DesktopApi(self.paths)
         self.assertEqual(Path(api.bootstrap()['outputPath']), self.paths.output)

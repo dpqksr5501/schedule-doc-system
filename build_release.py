@@ -39,7 +39,7 @@ def main():
              '--add-data', f'{launcher_manifest}{os.pathsep}assets/launcher']
     for name in ['index.html', 'style.css', 'document.css', 'app.js', 'schedule-core.js', '사용설명서.txt', '처음사용_5분안내.html',
                  'assets/template.hwpx', 'assets/manual.html', 'assets/app_icon.ico',
-                 *ASSET_FILES]:
+                 *ASSET_FILES, *(p.relative_to(ROOT).as_posix() for p in (ROOT / 'docs/releases').glob('v*.txt'))]:
         source = ROOT / name
         args += ['--add-data', f'{source}{os.pathsep}{Path(name).parent}']
     args.append(str(ROOT / 'main.py'))

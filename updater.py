@@ -17,6 +17,7 @@ from storage import atomic_bytes, atomic_replace
 from native_workers import self_command, independent_environment
 
 CURRENT_VERSION = VERSION
+RELEASE_PAGE = f'https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest'
 GITHUB_API_URL = f'https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest'
 MAX_DOWNLOAD = 250 * 1024 * 1024
 _UPDATE_LOCK = threading.Lock()
@@ -39,6 +40,29 @@ def _is_newer_version(latest, current):
         return _version(latest) > _version(current)
     except ValueError:
         return False
+
+
+def release_history():
+    from app_paths import resource_dir
+    notes = []
+    for path in (resource_dir() / 'docs' / 'releases').glob('v*.txt'):
+        version = path.stem[1:]
+        if _version(version) <= _version(VERSION):
+            notes.append({'version': version, 'text': path.read_text('utf-8-sig').strip()})
+    return sorted(notes, key=lambda note: _version(note['version']), reverse=True)
+
+
+def release_receipt(paths, previous_version):
+    marker = paths.updates / 'seen-version.txt'
+    try:
+        seen = marker.read_text('ascii').strip()
+        _version(seen)
+    except (FileNotFoundError, UnicodeError, ValueError):
+        seen = previous_version if previous_version and _is_newer_version(VERSION, previous_version) else VERSION
+        atomic_bytes(marker, seen.encode('ascii'))
+    if not _is_newer_version(VERSION, seen):
+        return []
+    return [note for note in release_history() if _is_newer_version(note['version'], seen)]
 
 
 def _request(url):

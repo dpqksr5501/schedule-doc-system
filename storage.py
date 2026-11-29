@@ -10,7 +10,10 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime
 from schedule_domain import MAX_BYTES, UnsupportedSchemaError, empty_snapshot, parse_snapshot, timestamp, validate_snapshot
+
+BACKUP_NAME = re.compile(r'snapshot-([0-9]{12,16})-([0-9a-f]{32})(?:-([0-9]{1,5}))?\.json')
 
 
 class LegacySelfTestFile(ValueError):
@@ -97,24 +100,35 @@ class SnapshotStore:
             if self._snapshot is not None:
                 return deepcopy(self._snapshot)
             primary = self.paths.database
-            backups = sorted(self.paths.backups.glob("snapshot-*.json"), reverse=True)
-            candidates = [primary, primary.with_suffix(".json.bak"), *backups]
-            existing = [path for path in candidates if path.exists()]
-            if not existing:
-                self._snapshot = empty_snapshot()
-                return deepcopy(self._snapshot)
+            def candidates():
+                yield primary
+                yield primary.with_suffix(".json.bak")
+                yield from sorted(self.paths.backups.iterdir(), reverse=True)
             failures, fixtures = [], []
-            for path in existing:
+            unsupported = None
+            for path in candidates():
+                if path.parent == self.paths.backups and not BACKUP_NAME.fullmatch(path.name):
+                    continue
                 try:
-                    snapshot = self._read(path)
+                    for attempt in range(3):
+                        try:
+                            snapshot = self._read(path)
+                            break
+                        except PermissionError:
+                            if attempt == 2:
+                                raise
+                            time.sleep(.1)
+                except FileNotFoundError:
+                    continue
                 except LegacySelfTestFile:
                     fixtures.append(path)
                     continue
-                except UnsupportedSchemaError:
+                except UnsupportedSchemaError as error:
                     if path == primary:
                         raise
+                    unsupported = error
                     continue
-                except (OSError, UnicodeError, ValueError, RecursionError) as error:
+                except (UnicodeError, ValueError, RecursionError) as error:
                     failures.append(str(error))
                     continue
                 if path != primary:
@@ -126,7 +140,12 @@ class SnapshotStore:
                     self.recovery = {"file": path.name, "savedAt": snapshot["savedAt"]}
                 self._snapshot = snapshot
                 return deepcopy(snapshot)
-            if fixtures and len(fixtures) == len(existing):
+            if unsupported is not None:
+                raise unsupported
+            if not failures and not fixtures:
+                self._snapshot = empty_snapshot()
+                return deepcopy(self._snapshot)
+            if fixtures and not failures:
                 # Only this exact historical self-test payload is known to hold
                 # no schedules. Unknown/corrupt/future data remains read-only.
                 preserved = []
@@ -154,14 +173,15 @@ class SnapshotStore:
                 raise ValueError("다른 저장 작업이 먼저 완료되었습니다. 화면을 다시 불러온 뒤 저장해 주세요.")
             proposed["revision"] = current["revision"] + 1
             proposed["savedAt"] = timestamp()
-            if len(encode(proposed)) > MAX_BYTES:
-                raise ValueError("데이터 크기가 16MB를 초과했습니다. 지난 일정을 정리해 주세요.")
+            content = encode(proposed)
+            if len(content) > MAX_BYTES:
+                raise ValueError("데이터가 16MB를 초과합니다. 백업 · 복원 · 업데이트에서 지난 연도를 보관한 뒤 다시 저장해 주세요.")
             if self.paths.database.exists():
                 old = encode(current)
-                history = self.paths.backups / ("snapshot-" + f'{current["revision"]:012d}' + "-" + uuid.uuid4().hex + ".json")
+                history = self.paths.backups / f'snapshot-{current["revision"]:012d}-{uuid.uuid4().hex}-{len(current["events"])}.json'
                 atomic_bytes(history, old)
                 atomic_bytes(self.paths.database.with_suffix(".json.bak"), old)
-            atomic_bytes(self.paths.database, encode(proposed))
+            atomic_bytes(self.paths.database, content)
             self._snapshot = proposed
             histories = sorted(self.paths.backups.glob("snapshot-*.json"), reverse=True)
             # Cleanup is best-effort; a committed save must not be reported as a failure.
@@ -175,16 +195,21 @@ class SnapshotStore:
     def list_backups(self):
         result = []
         for path in sorted(self.paths.backups.glob("snapshot-*.json"), reverse=True):
-            try:
-                item = self._read(path)
-                result.append({"id": path.name, "savedAt": item["savedAt"],
-                               "count": len(item["events"]), "revision": item["revision"]})
-            except (OSError, UnicodeError, ValueError, RecursionError):
+            match = BACKUP_NAME.fullmatch(path.name)
+            if not match:
                 continue
+            try:
+                created = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat()
+            except FileNotFoundError:
+                continue
+            result.append({"id": path.name, "savedAt": created,
+                           "count": int(match[3]) if match[3] is not None else None, "revision": int(match[1])})
+            if len(result) == 60:
+                break
         return result[:60]
 
     def read_backup(self, identifier):
-        if not isinstance(identifier, str) or not re.fullmatch(r'snapshot-[0-9]{12,16}-[0-9a-f]{32}\.json', identifier):
+        if not isinstance(identifier, str) or not BACKUP_NAME.fullmatch(identifier):
             raise ValueError("백업 선택 정보가 올바르지 않습니다.")
         return self._read(self.paths.backups / identifier)
 
@@ -192,7 +217,6 @@ class SnapshotStore:
         # A valid user backup can recover a store for which every automatic backup failed.
         validated = validate_snapshot(raw)
         with self._lock:
-            reset = False
             try:
                 self.load()
             except UnsupportedSchemaError:
@@ -202,11 +226,14 @@ class SnapshotStore:
                     raise
                 if self.paths.database.exists():
                     atomic_copy(self.paths.database, self.paths.backups / ("corrupt-" + uuid.uuid4().hex + ".json"))
-                self._snapshot = empty_snapshot()
-                reset = True
-            try:
-                return self.save(validated, expected_revision)
-            except Exception:
-                if reset:
-                    self._snapshot = None
-                raise
+                validated.update(revision=1, savedAt=timestamp())
+                candidate = self.paths.data / ('.restore-' + uuid.uuid4().hex)
+                try:
+                    atomic_bytes(candidate, encode(validated))
+                    verified = self._read(candidate)
+                    atomic_replace(candidate, self.paths.database)
+                    self._snapshot = verified
+                    return deepcopy(verified)
+                finally:
+                    candidate.unlink(missing_ok=True)
+            return self.save(validated, expected_revision)

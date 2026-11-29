@@ -6,6 +6,7 @@
   let started = false, starting = false, readOnly = false, working = false, writing = false, writeQueue = Promise.resolve();
   let history = [], draft, originalDraft, listPage = 1, toastTimer, lastFocus;
   let checkingUpdate = false, savingEvent = false;
+  let availableNotes = '', quickDraftId = null;
   const names = {daily: '일일 일정표', weekly: '주간 행사계획', monthly: '월간 일정표', list: '전체 일정 · 검색'};
   const attendeeNames = {gunsu: '군수님 참석', v_gunsu: '부군수님 참석', general: '일반 / 부서 행사'};
   const statusNames = {confirmed: '확정', tentative: '미확정', cancelled: '취소'};
@@ -20,6 +21,7 @@
   function updateControls() {
     const disabled = working || writing || readOnly || !started;
     $('updateNowBtn').disabled = disabled || !!draft;
+    $('quickInput').disabled = working;
     for (const id of ['newBtn', 'guideNewBtn', 'hintNewBtn', 'quickBtn', 'saveEventBtn', 'deleteBtn', 'copyBtn']) $(id).disabled = disabled;
     $('saveEventBtn').disabled = disabled || savingEvent;
     $('undoBtn').disabled = disabled || !history.length;
@@ -36,13 +38,15 @@
     const operation = writeQueue.then(async () => {
       if (readOnly) throw new Error('백업을 복원한 뒤 일정을 입력해 주세요.');
       if (working) throw new Error('현재 작업이 완료된 뒤 다시 시도해 주세요.');
+      if (!track && !history.length) return;
       writing = true; updateControls(); $('saveStatus').textContent = '저장 중…';
-      const before = structuredClone(state), next = structuredClone(state);
+      const before = state, next = structuredClone(state);
       try {
         change(next);
         const result = check(await api.save_persistent_data(JSON.stringify(next), state.revision));
         state = result.snapshot;
         if (track) { history.push(before); history = history.slice(-30); }
+        else history.pop();
         savedStatus(); render(); return result;
       } finally { writing = false; updateControls(); }
     });
@@ -51,9 +55,11 @@
   }
   async function undo() {
     if (!history.length) return;
-    const previous = structuredClone(history[history.length - 1]);
-    await commit(next => { next.events = previous.events; next.deletedEvents = previous.deletedEvents; next.settings = previous.settings; }, false);
-    history.pop(); updateControls(); toast('최근 변경을 되돌렸습니다.');
+    const result = await commit(next => {
+      const previous = history[history.length - 1];
+      next.events = previous.events; next.deletedEvents = previous.deletedEvents; next.settings = previous.settings;
+    }, false);
+    if (result) toast('최근 변경을 되돌렸습니다.');
   }
   async function confirmAction(title, message, button = '계속') {
     $('confirmTitle').textContent = title; $('confirmMessage').textContent = message; $('confirmYes').textContent = button;
@@ -80,7 +86,7 @@
   function updateUsageGuide(plan) {
     const tip = $('guideTip');
     $('documentHint').hidden = true;
-    if (readOnly) { tip.textContent = '일정 데이터를 읽지 못했습니다. 백업 · 복원 · 업데이트에서 복원 방법을 확인해 주세요.'; return; }
+    if (readOnly) { tip.textContent = recoveryAdvice() + ' [백업 · 복원 · 업데이트]에서 확인하세요.'; return; }
     if (!state.events.length) tip.textContent = '첫 일정부터 입력해 보세요. 일정 저장은 입력 내용 보관이고, 한글 저장은 배부할 문서를 만드는 기능입니다.';
     else if (view === 'list') tip.textContent = '행사명·장소·메모로 찾을 수 있습니다. 한글 문서를 만들려면 왼쪽에서 일일·주간·월간을 선택하세요.';
     else if (plan) {
@@ -197,6 +203,7 @@
       }
       event.updatedAt = new Date().toISOString();
       await commit(next => { const index = next.events.findIndex(e => e.id === event.id); if (index >= 0) next.events[index] = event; else next.events.push(event); });
+      if (event.id === quickDraftId) { $('quickInput').value = ''; quickDraftId = null; }
       selected = event.date; $('eventDialog').close(); draft = null; render(); toast('일정을 저장했습니다. 한글 문서는 [한글 저장 (.hwp)]으로 새로 만드세요.');
       if (api.set_editing) await api.set_editing(false);
     } catch (error) { $('eventError').textContent = error.message; $('eventError').hidden = false; $('eventError').scrollIntoView({block: 'nearest'}); errorMessage(error); }
@@ -224,9 +231,61 @@
     await commit(next => { outcome = C.copyWeek(next, ids, selected, details); next.events.push(...outcome.added); });
     closeUtility(); toast(`${outcome.added.length}건을 가져왔습니다. 중복 ${outcome.skipped}건은 건너뛰었습니다.`);
   }
+  function recoveryAdvice() {
+    if (information.recoveryKind === 'version') return '더 최신 프로그램이 필요한 일정 파일입니다. 배포 페이지에서 최신 설치 파일을 실행해 주세요.';
+    if (information.recoveryKind === 'access') return '일정 파일에 접근하지 못했습니다. 파일 잠금과 폴더 권한을 확인한 뒤 다시 읽어 주세요.';
+    return '일정 파일을 읽지 못했습니다. 백업 파일을 선택해 내용을 확인한 뒤 복원해 주세요.';
+  }
+
   async function showTools() {
-    const result = check(await api.list_backups());
-    utility('백업 · 복원 · 프로그램 관리', `<section class="utility-section"><h3>내 일정 백업</h3><p>일정, 휴지통, 업무 메모를 하나의 백업 파일로 보관합니다.</p><div class="utility-actions"><button class="button primary" data-action="backup">지금 백업하기</button><button class="button secondary" data-action="restore-file">백업 파일 선택</button></div></section><section class="utility-section"><h3>자동 백업에서 복원</h3><p>최근 저장 이전의 상태를 60개까지 보관합니다. 선택하면 복원할 내용부터 확인합니다.</p>${result.items.length ? result.items.map(item => `<div class="backup-row"><div><strong>${h(item.savedAt ? new Date(item.savedAt).toLocaleString('ko-KR') : '이전 데이터')}</strong><small>일정 ${item.count}건 · 저장 순서 ${item.revision}</small></div><button class="button secondary" data-backup="${h(item.id)}">내용 확인</button></div>`).join('') : '<p>첫 일정 저장 후 자동 백업이 쌓입니다.</p>'}</section><section class="utility-section"><h3>화면 글자 크기</h3><div class="utility-actions"><button class="button secondary" data-font="normal">기본 크기</button><button class="button secondary" data-font="large">크게 보기</button></div></section><section class="utility-section"><h3>프로그램 업데이트</h3><p>현재 v${h(information.version)} · 실행 시 새 버전을 자동 확인·적용합니다. 입력 중에는 재시작을 미루며, 업데이트 실패 후에는 아래 버튼으로 다시 시도합니다.</p><button class="button secondary" data-action="update">새 버전 확인</button><div id="updateResult"></div></section>`);
+    const canRestore = !readOnly || information.recoveryKind === 'restore';
+    const years = [...new Set([...state.events, ...state.deletedEvents].map(e => e.date.slice(0, 4)))]
+      .filter(year => year < C.today().slice(0, 4)).sort().reverse();
+    utility('백업 · 복원 · 프로그램 관리', `
+      ${readOnly ? `<section class="utility-section"><p>${h(recoveryAdvice())}</p><button class="button secondary" data-action="retry-read">다시 읽기</button> ${information.recoveryKind === 'version' ? '<button class="button primary" data-action="release-page">최신 설치 파일 안내</button>' : ''}</section>` : ''}
+      <section class="utility-section"><h3>내 일정 백업</h3><p>일정, 휴지통, 업무 메모를 하나의 백업 파일로 보관합니다.</p>
+      <div class="utility-actions"><button class="button primary" data-action="backup" ${readOnly ? 'disabled' : ''}>지금 백업하기</button>
+      <button class="button secondary" data-action="restore-file" ${canRestore ? '' : 'disabled'}>백업 파일 선택</button></div>
+      <p id="storageUsage"></p>${years.length && !readOnly ? `<details><summary>지난 연도 보관 · 정리</summary><p>선택한 연도의 일정과 휴지통을 별도 JSON 파일로 보관한 뒤 현재 목록에서 정리합니다.</p><select id="archiveYear" aria-label="보관할 연도">${years.map(y => `<option>${h(y)}</option>`).join('')}</select> <button class="button secondary" data-action="archive-year">대상 확인</button></details>` : ''}</section>
+      <section class="utility-section"><h3>자동 백업에서 복원</h3><div id="backupList">목록을 불러오는 중…</div></section>
+      <section class="utility-section"><h3>화면 글자 크기</h3><div class="utility-actions"><button class="button secondary" data-font="normal">기본 크기</button><button class="button secondary" data-font="large">크게 보기</button></div></section>
+      <section class="utility-section"><h3>프로그램 업데이트</h3><p>현재 v${h(information.version)} · 새 버전이 있으면 재시작 전에 알려드립니다.</p>
+      <button class="button secondary" data-action="update">새 버전 확인</button> <button class="button secondary" data-action="history">업데이트 내역</button><div id="updateResult"></div></section>`);
+    const list = $('backupList');
+    try {
+      const result = check(await api.list_backups());
+      if (!list.isConnected) return;
+      if (result.limitBytes) $('storageUsage').textContent = `일정 데이터 ${(result.usedBytes / 1048576).toFixed(1)} / 16 MB` + (result.usedBytes >= result.limitBytes * .8 ? ' · 지난 연도를 보관하면 공간을 확보할 수 있습니다.' : '');
+      list.innerHTML = result.items.map(item => `<div class="backup-row"><div><strong>${h(new Date(item.savedAt).toLocaleString('ko-KR'))}</strong><small>${item.count == null ? '선택하면 건수 확인' : '일정 ' + Number(item.count) + '건'} · 저장 순서 ${Number(item.revision)}</small></div><button class="button secondary" data-backup="${h(item.id)}" ${canRestore ? '' : 'disabled'}>내용 확인</button></div>`).join('') || '<p>첫 일정 저장 후 자동 백업이 쌓입니다.</p>';
+    } catch (error) { list.textContent = '자동 백업 목록을 읽지 못했습니다. ' + error.message; }
+  }
+
+  async function archiveYear() {
+    const year = Number($('archiveYear').value);
+    const revision = state.revision;
+    const count = events => events.filter(e => Number(e.date.slice(0, 4)) === year).length;
+    if (!await confirmAction(`${year}년 일정을 보관할까요?`, `일정 ${count(state.events)}건 · 휴지통 ${count(state.deletedEvents)}건\n데이터백업 폴더에 해당 연도의 메모를 포함한 JSON을 저장하고 검증한 뒤 현재 목록에서 정리합니다. 이 파일로 복원하면 현재 목록 전체가 교체됩니다.`, '보관 후 정리')) return;
+    await writeQueue;
+    setWorking(true);
+    try {
+      const result = check(await api.archive_year(year, revision));
+      history.push(state); history = history.slice(-30); state = result.snapshot;
+      savedStatus(); render(); closeUtility(); notice('연도별 백업을 확인하고 정리했습니다. ' + result.path);
+    } finally { setWorking(false); }
+  }
+
+  function showNotes(title, notes) {
+    utility(title, notes.map(note => `<section class="utility-section"><p class="release-note">${h(note.text)}</p></section>`).join('') || '<p>표시할 변경 내역이 없습니다.</p>');
+  }
+
+  function showReceipt(notes) {
+    if (!notes?.length) return;
+    if (working || writing || draft || $('quickInput').value.trim() || document.querySelector('dialog[open]')) {
+      setTimeout(() => showReceipt(notes), 1500);
+      return;
+    }
+    showNotes('업데이트했습니다 · v' + information.version, notes);
+    $('utilityDialog').addEventListener('close', () => run(async () => check(await api.acknowledge_update())), {once: true});
   }
   function showHelp() {
     utility('사용 방법 · 파일 저장 위치', `<div class="help-branding"><img class="help-symbol" src="assets/branding/boeun-symbol.jpg" alt="보은군 심벌마크"><img class="help-vision" src="assets/branding/vision-stacked.jpg" alt="군민이 행복한 도시형 농촌 보은"></div><section class="utility-section"><h3>처음에는 세 가지만 기억하세요.</h3><p>① 새 일정을 입력하고 저장합니다.<br>② 일일·주간·월간 양식을 고릅니다.<br>③ 한글 저장 (.hwp) 또는 인쇄를 누릅니다.</p><p>화면의 일정을 누르면 참석 예정자, 준비사항, 업무 메모와 확인 목록을 함께 수정할 수 있습니다.</p></section><section class="utility-section"><h3>바탕화면 출력 폴더</h3><p>기본 한글 저장은 실제 HWP 파일을 만듭니다. 한글의 접근 승인창이 나타나면 경로를 확인하고 허용해 주세요. 한글 파일은 양식별 폴더에, 백업 파일은 데이터백업 폴더에 보관합니다.</p><div class="path-box">${h(information.outputPath)}</div><button class="button primary" data-action="folder">저장 폴더 열기</button></section><section class="utility-section"><h3>프로그램과 일정 데이터</h3><p>배포 실행 파일을 처음 열면 바탕화면 실행 바로가기가 준비됩니다. 프로그램 파일과 일정은 서로 다른 곳에 보관되므로 업데이트 후에도 일정을 유지합니다.</p><div class="path-box">프로그램: ${h(information.appPath)}<br>일정 데이터: ${h(information.dataPath)}</div></section><section class="utility-section"><h3>업무 메모와 출력</h3><p>메모는 기본 한글 문서와 인쇄물에서 빠집니다. 일정표에는 ‘출력 주석 포함’으로 짧은 안내만 넣을 수 있습니다. 자세한 참석자·준비사항·메모는 ‘상세 업무자료 첨부’를 선택하면 뒤쪽 참고자료에 붙습니다. 전체 데이터 백업에는 메모도 포함됩니다.</p><button class="button secondary" data-action="manual">자세한 사용설명서 열기</button></section>`);
@@ -270,7 +329,7 @@
     } finally { setWorking(false); }
   }
   async function checkUpdate(automatic = false) {
-    if (checkingUpdate || working || writing || readOnly) return;
+    if (checkingUpdate || working || writing || (automatic && readOnly)) return;
     checkingUpdate = true;
     const target = $('updateResult') || $('updateStatus'); target.textContent = '새 버전을 확인하는 중…';
     try {
@@ -278,13 +337,16 @@
       if (!result.success) { target.textContent = result.message; return; }
       if (!result.hasUpdate) { target.textContent = '현재 정식 버전을 사용하고 있습니다.'; $('updateBanner').hidden = true; return; }
       target.textContent = `새 버전 v${result.latestVersion}\n${result.releaseNotes || ''}${result.canApply ? '' : '\n' + result.message}`;
+      if (readOnly) { target.textContent += '\n최신 설치 파일은 GitHub 배포 페이지에서 받을 수 있습니다.'; return; }
       if (!result.canApply) return;
+      availableNotes = result.releaseNotes || '새 정식 버전이 준비되었습니다.';
       $('updateStatus').textContent = `새 버전 v${result.latestVersion}이 있습니다. 일정과 문서는 유지됩니다.`;
       $('updateBanner').hidden = false;
       // A network response must never interrupt an edit or an open dialog.
-      if (working || writing || draft || (automatic && document.querySelector('dialog[open]'))) return;
-      if (!automatic && !await confirmAction('새 버전을 적용할까요?', `v${information.version} → v${result.latestVersion}\n일정은 그대로 유지하고 프로그램을 다시 시작합니다. 기존 버전도 복구용으로 보관합니다.`, '다운로드 후 재시작')) return;
-      if (working || writing || draft || readOnly) return;
+      if (automatic || working || writing || draft) return;
+      if ($('quickInput').value.trim()) { toast('빠른 입력을 저장하거나 입력칸을 비운 뒤 다시 시도해 주세요.'); return; }
+      if (!await confirmAction('새 버전을 적용할까요?', `v${information.version} → v${result.latestVersion}\n${availableNotes}\n\n일정을 유지하고 프로그램을 다시 시작합니다.`, '다운로드 후 재시작')) return;
+      if (working || writing || draft || readOnly || $('quickInput').value.trim()) return;
       setWorking(true); await writeQueue;
       target.textContent = $('updateStatus').textContent = '새 버전을 다운로드하고 확인하는 중입니다. 완료하면 자동으로 다시 시작합니다.';
       try { check(await api.apply_update()); toast('새 버전을 시작합니다.'); }
@@ -297,9 +359,11 @@
     const click = (id, action) => $(id).addEventListener('click', () => run(action));
     click('newBtn', () => openEvent()); click('undoBtn', undo); click('todayBtn', () => { selected = C.today(); render(); }); click('prevBtn', () => movePeriod(-1)); click('nextBtn', () => movePeriod(1));
     click('updateNowBtn', () => checkUpdate());
+    click('updateDetailsBtn', () => showNotes('적용할 업데이트', [{text: availableNotes}]));
+    click('updateLaterBtn', () => { $('updateBanner').hidden = true; });
     click('guideNewBtn', () => openEvent()); click('hintNewBtn', () => openEvent()); click('guideHelpBtn', showHelp);
     click('hintFindBtn', () => { if (working || writing) return; view = 'list'; listPage = 1; $('searchInput').value = ''; $('listStatus').value = 'all'; render(); $('searchInput').focus(); });
-    click('quickBtn', () => { const event = C.quickInput($('quickInput').value, selected); openEvent(event); });
+    click('quickBtn', () => { const event = C.quickInput($('quickInput').value, selected); openEvent(event); quickDraftId = event.id; });
     $('quickInput').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); $('quickBtn').click(); } });
     $('selectedDate').addEventListener('change', () => run(() => { C.dateObject($('selectedDate').value); selected = $('selectedDate').value; render(); }));
     for (const id of ['gunsuOnly','includeNotes','includeAnnotation','weekendPair']) $(id).addEventListener('change', render);
@@ -320,6 +384,10 @@
       if (button.dataset.backup) return previewRestore(check(await api.get_backup(button.dataset.backup)).content);
       if (button.dataset.font) { await commit(next => { next.settings.fontSize = button.dataset.font; }); toast('화면 글자 크기를 변경했습니다.'); return; }
       switch (button.dataset.action) {
+        case 'archive-year': return archiveYear();
+        case 'history': return showNotes('업데이트 내역', check(await api.release_history()).notes);
+        case 'retry-read': return location.reload();
+        case 'release-page': return check(await api.open_release_page());
         case 'copy': return copySelected(); case 'folder': return check(await api.open_export_folder()); case 'manual': return check(await api.open_manual());
         case 'backup': { const result = check(await api.backup_data()); toast(result.message); return; }
         case 'restore-file': $('restoreFile').click(); return; case 'update': return checkUpdate();
@@ -334,7 +402,7 @@
     const examples = [ ['09:00','주요 업무 보고','군청 소회의실','gunsu'], ['11:00','주민 소통 간담회','군청 대회의실','gunsu'], ['14:00','지역 현안 점검','현장 방문','v_gunsu'] ];
     if (new URLSearchParams(location.search).get('empty') !== '1') snapshot.events = examples.map(([time,title,place,attendee], i) => ({...C.newEvent(), time, title, place, attendee, dept: '행정운영과', status: i === 2 ? 'tentative' : 'confirmed', annotation: i === 1 ? '주민 대표 3명 참석 · 군수님 인사말 3분' : '', participants: i === 1 ? '주민 대표, 관련 부서장' : '', preparation: i === 1 ? '군수님 인사말 3분, 현안 자료 준비' : '', checklist: i === 1 ? [{id:C.id(), text:'자료 10부 준비', done:false}] : []}));
     const unavailable = async () => ({success:false,message:'화면 미리보기입니다. 파일 저장은 데스크톱 프로그램에서 이용해 주세요.'});
-    return {bootstrap: async () => ({success:true,snapshot,version:'2.2.2',outputPath:'바탕화면 / 군수실_일정_출력문서',dataPath:'실제 데이터에 접근하지 않는 미리보기',appPath:'미리보기'}), ready:async()=>({success:true}),
+    return {bootstrap: async () => ({success:true,snapshot,version:'2.3.0',outputPath:'바탕화면 / 군수실_일정_출력문서',dataPath:'실제 데이터에 접근하지 않는 미리보기',appPath:'미리보기'}), ready:async()=>({success:true}), release_history:async()=>({success:true,notes:[]}), archive_year:unavailable,
       preview_document:async(request)=>{const response=await fetch('/preview-document',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({snapshot,request})});if(!response.ok) throw new Error('개발용 preview_server.py로 화면을 열어 주세요.');return response.json();}, save_persistent_data:async(content, expected)=>{if(expected!==snapshot.revision) return {success:false,message:'저장 순서 불일치'}; snapshot=JSON.parse(content);snapshot.revision++;snapshot.savedAt=new Date().toISOString();return {success:true,snapshot:structuredClone(snapshot)};}, list_backups:async()=>({success:true,items:[]}), export_document:unavailable, backup_data:unavailable, preview_restore:unavailable,restore_data:unavailable,open_export_folder:unavailable,open_last_output:unavailable,open_manual:unavailable,export_csv:unavailable,check_update:unavailable};
   }
   async function start() {
@@ -348,7 +416,7 @@
     bind(); savedStatus(); $('versionLabel').textContent = 'v' + information.version; $('outputPath').textContent = information.outputPath;
     const messages = [];
     if (preview) messages.push('화면 미리보기입니다. 입력 내용은 이 화면에만 잠시 보관되며, 실제 일정이나 파일은 변경하지 않습니다.');
-    if (readOnly) messages.push(information.recoveryError);
+    if (readOnly) messages.push(recoveryAdvice() + ' ' + information.recoveryError);
     if (information.recovery) messages.push(information.recovery.kind === 'legacySelfTest' ? information.recovery.message : `자동 백업으로 복구했습니다. 복구 시각: ${information.recovery.savedAt || '이전 데이터'}. 최근 일정과 메모를 확인해 주세요.`);
     if (information.outputError) messages.push(information.outputError);
     if (information.updateWarning) messages.push(information.updateWarning);
@@ -363,7 +431,10 @@
         }
       } catch (error) { notice('이전 화면의 일정을 가져오지 못했습니다. 이전 프로그램에서 데이터 백업을 저장한 뒤 백업·복원 메뉴를 이용해 주세요. ' + error.message); }
     }
-    if (!preview && !readOnly && ready.success && ready.automaticUpdate) run(() => checkUpdate(true));
+    if (!preview && !readOnly && ready.success) {
+      showReceipt(ready.receipt);
+      if (ready.automaticUpdate) run(() => checkUpdate(true));
+    }
   }
   window.addEventListener('pywebviewready', () => run(start), {once:true});
   window.addEventListener('DOMContentLoaded', () => { if (preview || window.pywebview?.api) run(start); else setTimeout(() => { if (!started) notice('데스크톱 프로그램 연결을 기다리고 있습니다. 실행 파일(군수실 일정 관리 설치.exe)로 열어 주세요. 브라우저에서 HTML 파일만 열면 실제 일정이 저장되지 않습니다.'); }, 5000); });
