@@ -164,15 +164,33 @@ class LauncherTests(unittest.TestCase):
 
     def test_update_handoff_uses_fixed_launcher_and_canonical_previous_path(self):
         self.activate_current()
+        from schedule_domain import empty_snapshot
+        snapshot = dict(empty_snapshot(), revision=4)
+        view = {'view': 'weekly', 'date': '2026-10-02'}
+        digest = 'sha256:' + 'a' * 64
         with patch('updater.sys.frozen', True, create=True), \
              patch('updater.sys.executable', str(self.paths.desktop / 'renamed.exe')), \
-             patch('updater._fetch_release', return_value=('99.0.0', '', {'digest':'sha256:'+'a'*64,'size':1000})), \
+             patch('updater._fetch_release', return_value=('99.0.0', '', {'digest': digest, 'size': 1000})), \
              patch('updater._download'), patch('updater.subprocess.Popen') as popen:
-            self.assertTrue(updater.prepare_update(self.paths)['success'])
+            self.assertTrue(updater.prepare_update(self.paths, '99.0.0', digest, view, snapshot)['success'])
         command = popen.call_args.args[0]
         self.assertEqual(command[:2], [str(launcher_path(self.paths)), '--apply-update'])
         plan = json.loads((self.paths.updates / (command[2] + '.json')).read_text('utf-8'))
         self.assertEqual(Path(plan['previous']), installation.executable_for(self.paths).resolve())
+        self.assertEqual(plan['scheduleView'], view)
+        self.assertEqual(json.loads((self.paths.backups / 'before-update.json').read_text('utf-8')), snapshot)
+
+    def test_release_change_never_downloads_or_launches(self):
+        expected = 'sha256:' + 'a' * 64
+        for release in [('99.0.1', '', {'digest': expected}), ('99.0.0', '', {'digest': 'sha256:' + 'b' * 64}),
+                        ('99.0.0', '', None)]:
+            with self.subTest(release=release), patch('updater.sys.frozen', True, create=True), \
+                 patch('updater._fetch_release', return_value=release), patch('updater._download') as download, \
+                 patch('updater.subprocess.Popen') as launch:
+                result = updater.prepare_update(self.paths, '99.0.0', expected, {'view': 'daily', 'date': '2026-10-02'}, {})
+                self.assertTrue(result['refreshRequired'])
+                download.assert_not_called()
+                launch.assert_not_called()
 
     def test_failed_update_restores_pointer_before_launching_previous(self):
         old = self.executable(VERSION, b'MZ-old-app')

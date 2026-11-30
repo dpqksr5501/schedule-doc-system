@@ -318,8 +318,8 @@ class IsolatedTests(unittest.TestCase):
 
     def test_upgrade_receipt_survives_restart_until_acknowledged(self):
         from app_info import VERSION
-        notes = updater.release_receipt(self.paths, '2.2.1')
-        self.assertEqual([item['version'] for item in notes], [VERSION, '2.2.2'])
+        notes = updater.release_receipt(self.paths, '2.2.2')
+        self.assertEqual([item['version'] for item in notes], [VERSION, '2.3.0'])
         self.assertEqual(updater.release_receipt(self.paths, None), notes)
         self.assertTrue(DesktopApi(self.paths).acknowledge_update()['success'])
         self.assertEqual(updater.release_receipt(self.paths, '2.2.1'), [])

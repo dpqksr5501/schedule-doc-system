@@ -6,7 +6,7 @@
   let started = false, starting = false, readOnly = false, working = false, writing = false, writeQueue = Promise.resolve();
   let history = [], draft, originalDraft, listPage = 1, toastTimer, lastFocus;
   let checkingUpdate = false, savingEvent = false;
-  let availableNotes = '', quickDraftId = null;
+  let availableRelease = null, quickDraftId = null;
   const names = {daily: '일일 일정표', weekly: '주간 행사계획', monthly: '월간 일정표', list: '전체 일정 · 검색'};
   const attendeeNames = {gunsu: '군수님 참석', v_gunsu: '부군수님 참석', general: '일반 / 부서 행사'};
   const statusNames = {confirmed: '확정', tentative: '미확정', cancelled: '취소'};
@@ -20,7 +20,9 @@
   function setWorking(value) { working = value; updateControls(); }
   function updateControls() {
     const disabled = working || writing || readOnly || !started;
-    $('updateNowBtn').disabled = disabled || !!draft;
+    $('updateNowBtn').disabled = disabled || !!draft || checkingUpdate;
+    $('updateDetailsBtn').disabled = working;
+    $('updateLaterBtn').disabled = working;
     $('quickInput').disabled = working;
     for (const id of ['newBtn', 'guideNewBtn', 'hintNewBtn', 'quickBtn', 'saveEventBtn', 'deleteBtn', 'copyBtn']) $(id).disabled = disabled;
     $('saveEventBtn').disabled = disabled || savingEvent;
@@ -331,35 +333,62 @@
   async function checkUpdate(automatic = false) {
     if (checkingUpdate || working || writing || (automatic && readOnly)) return;
     checkingUpdate = true;
-    const target = $('updateResult') || $('updateStatus'); target.textContent = '새 버전을 확인하는 중…';
+    updateControls();
+    const target = $('updateResult') || $('updateStatus');
+    target.textContent = '새 버전을 확인하는 중…';
     try {
       const result = await api.check_update();
       if (!result.success) { target.textContent = result.message; return; }
-      if (!result.hasUpdate) { target.textContent = '현재 정식 버전을 사용하고 있습니다.'; $('updateBanner').hidden = true; return; }
+      availableRelease = null;
+      $('updateBanner').hidden = true;
+      if (!result.hasUpdate) { target.textContent = '현재 정식 버전을 사용하고 있습니다.'; return; }
       target.textContent = `새 버전 v${result.latestVersion}\n${result.releaseNotes || ''}${result.canApply ? '' : '\n' + result.message}`;
       if (readOnly) { target.textContent += '\n최신 설치 파일은 GitHub 배포 페이지에서 받을 수 있습니다.'; return; }
       if (!result.canApply) return;
-      availableNotes = result.releaseNotes || '새 정식 버전이 준비되었습니다.';
+      if (target.id === 'updateResult') target.textContent += '\n\n창을 닫고 상단의 [업데이트 후 다시 시작]을 누르면 적용할 수 있습니다.';
+      availableRelease = result;
       $('updateStatus').textContent = `새 버전 v${result.latestVersion}이 있습니다. 일정과 문서는 유지됩니다.`;
       $('updateBanner').hidden = false;
-      // A network response must never interrupt an edit or an open dialog.
-      if (automatic || working || writing || draft) return;
-      if ($('quickInput').value.trim()) { toast('빠른 입력을 저장하거나 입력칸을 비운 뒤 다시 시도해 주세요.'); return; }
-      if (!await confirmAction('새 버전을 적용할까요?', `v${information.version} → v${result.latestVersion}\n${availableNotes}\n\n일정을 유지하고 프로그램을 다시 시작합니다.`, '다운로드 후 재시작')) return;
-      if (working || writing || draft || readOnly || $('quickInput').value.trim()) return;
-      setWorking(true); await writeQueue;
-      target.textContent = $('updateStatus').textContent = '새 버전을 다운로드하고 확인하는 중입니다. 완료하면 자동으로 다시 시작합니다.';
-      try { check(await api.apply_update()); toast('새 버전을 시작합니다.'); }
-      catch (error) { setWorking(false); $('updateStatus').textContent = '업데이트를 완료하지 못했습니다. 현재 버전은 계속 사용할 수 있습니다. ' + error.message; if (!automatic) throw error; }
-    } finally { checkingUpdate = false; }
+    } finally { checkingUpdate = false; updateControls(); }
+  }
+  function canApplyUpdate() {
+    return !checkingUpdate && !working && !writing && !savingEvent && !draft && !readOnly &&
+      !document.querySelector('dialog[open]') && !$('updateBanner').hidden;
+  }
+  async function applyUpdate() {
+    const release = availableRelease;
+    if (!release || !canApplyUpdate()) return;
+    if ($('quickInput').value.trim()) { toast('빠른 입력을 저장하거나 입력칸을 비운 뒤 다시 시도해 주세요.'); return; }
+    const notes = release.releaseNotes || '새 정식 버전이 준비되었습니다.';
+    if (!await confirmAction('새 버전을 적용할까요?', `v${information.version} → v${release.latestVersion}\n${notes}\n\n일정을 유지하고 프로그램을 다시 시작합니다.`, '다운로드 후 재시작')) return;
+    await writeQueue;
+    if (release !== availableRelease || !canApplyUpdate() || $('quickInput').value.trim()) return;
+    setWorking(true);
+    $('updateStatus').textContent = '새 버전을 다운로드하고 확인하는 중입니다. 완료하면 자동으로 다시 시작합니다.';
+    try {
+      const result = await api.apply_update(release.latestVersion, release.releaseDigest, {view, date: selected});
+      if (result.refreshRequired) {
+        availableRelease = null;
+        $('updateBanner').hidden = true;
+        setWorking(false);
+        toast(result.message);
+        await checkUpdate();
+        return;
+      }
+      check(result);
+      toast('새 버전을 시작합니다.');
+    } catch (error) {
+      setWorking(false);
+      $('updateStatus').textContent = '업데이트를 완료하지 못했습니다. 현재 버전은 계속 사용할 수 있습니다. ' + error.message;
+    }
   }
   function movePeriod(direction) { const d = C.dateObject(selected); if (view === 'monthly') { d.setDate(1); d.setMonth(d.getMonth() + direction); selected = C.dateString(d); } else selected = C.addDays(selected, direction * (view === 'weekly' ? 7 : 1)); render(); }
   function bind() {
     $('viewNav').addEventListener('click', event => { const button = event.target.closest('[data-view]'); if (button) { view = button.dataset.view; listPage = 1; render(); } });
     const click = (id, action) => $(id).addEventListener('click', () => run(action));
     click('newBtn', () => openEvent()); click('undoBtn', undo); click('todayBtn', () => { selected = C.today(); render(); }); click('prevBtn', () => movePeriod(-1)); click('nextBtn', () => movePeriod(1));
-    click('updateNowBtn', () => checkUpdate());
-    click('updateDetailsBtn', () => showNotes('적용할 업데이트', [{text: availableNotes}]));
+    click('updateNowBtn', applyUpdate);
+    click('updateDetailsBtn', () => showNotes('적용할 업데이트', [{text: availableRelease?.releaseNotes || '새 정식 버전이 준비되었습니다.'}]));
     click('updateLaterBtn', () => { $('updateBanner').hidden = true; });
     click('guideNewBtn', () => openEvent()); click('hintNewBtn', () => openEvent()); click('guideHelpBtn', showHelp);
     click('hintFindBtn', () => { if (working || writing) return; view = 'list'; listPage = 1; $('searchInput').value = ''; $('listStatus').value = 'all'; render(); $('searchInput').focus(); });
@@ -402,7 +431,7 @@
     const examples = [ ['09:00','주요 업무 보고','군청 소회의실','gunsu'], ['11:00','주민 소통 간담회','군청 대회의실','gunsu'], ['14:00','지역 현안 점검','현장 방문','v_gunsu'] ];
     if (new URLSearchParams(location.search).get('empty') !== '1') snapshot.events = examples.map(([time,title,place,attendee], i) => ({...C.newEvent(), time, title, place, attendee, dept: '행정운영과', status: i === 2 ? 'tentative' : 'confirmed', annotation: i === 1 ? '주민 대표 3명 참석 · 군수님 인사말 3분' : '', participants: i === 1 ? '주민 대표, 관련 부서장' : '', preparation: i === 1 ? '군수님 인사말 3분, 현안 자료 준비' : '', checklist: i === 1 ? [{id:C.id(), text:'자료 10부 준비', done:false}] : []}));
     const unavailable = async () => ({success:false,message:'화면 미리보기입니다. 파일 저장은 데스크톱 프로그램에서 이용해 주세요.'});
-    return {bootstrap: async () => ({success:true,snapshot,version:'2.3.0',outputPath:'바탕화면 / 군수실_일정_출력문서',dataPath:'실제 데이터에 접근하지 않는 미리보기',appPath:'미리보기'}), ready:async()=>({success:true}), release_history:async()=>({success:true,notes:[]}), archive_year:unavailable,
+    return {bootstrap: async () => ({success:true,snapshot,version:'2.3.1',outputPath:'바탕화면 / 군수실_일정_출력문서',dataPath:'실제 데이터에 접근하지 않는 미리보기',appPath:'미리보기'}), ready:async()=>({success:true}), release_history:async()=>({success:true,notes:[]}), archive_year:unavailable,
       preview_document:async(request)=>{const response=await fetch('/preview-document',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({snapshot,request})});if(!response.ok) throw new Error('개발용 preview_server.py로 화면을 열어 주세요.');return response.json();}, save_persistent_data:async(content, expected)=>{if(expected!==snapshot.revision) return {success:false,message:'저장 순서 불일치'}; snapshot=JSON.parse(content);snapshot.revision++;snapshot.savedAt=new Date().toISOString();return {success:true,snapshot:structuredClone(snapshot)};}, list_backups:async()=>({success:true,items:[]}), export_document:unavailable, backup_data:unavailable, preview_restore:unavailable,restore_data:unavailable,open_export_folder:unavailable,open_last_output:unavailable,open_manual:unavailable,export_csv:unavailable,check_update:unavailable};
   }
   async function start() {
@@ -412,6 +441,10 @@
     starting = true;
     try { information = check(await api.bootstrap()); } finally { starting = false; }
     state = information.snapshot; readOnly = !!information.readOnly; started = true;
+    if (!readOnly && information.updateView) {
+      view = information.updateView.view;
+      selected = information.updateView.date;
+    }
     $('usageGuide').open = !state.events.length;
     bind(); savedStatus(); $('versionLabel').textContent = 'v' + information.version; $('outputPath').textContent = information.outputPath;
     const messages = [];
@@ -433,7 +466,7 @@
     }
     if (!preview && !readOnly && ready.success) {
       showReceipt(ready.receipt);
-      if (ready.automaticUpdate) run(() => checkUpdate(true));
+      if (ready.checkForUpdates) run(() => checkUpdate(true));
     }
   }
   window.addEventListener('pywebviewready', () => run(start), {once:true});

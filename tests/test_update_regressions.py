@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import main
 import installation
 import sys
-from storage import atomic_copy
+from storage import atomic_bytes, atomic_copy
 from app_info import ASSET_NAME, VERSION
 from app_paths import AppPaths
 from schedule_domain import empty_snapshot
@@ -98,17 +98,37 @@ class UpdateRegressionTests(unittest.TestCase):
             self.assertFalse(api.apply_update()['success'])
         prepare.assert_not_called()
 
-    def test_failed_update_disables_automatic_retry_until_manual_success(self):
+    def test_failed_update_still_checks_available_versions_without_installing(self):
         api = main.DesktopApi(self.paths)
         with patch('main.sys.frozen', True, create=True):
-            self.assertTrue(api.ready()['automaticUpdate'])
+            self.assertTrue(api.ready()['checkForUpdates'])
             self.paths.updates.mkdir(parents=True)
             (self.paths.updates / 'last_failure.txt').write_text('startup failed')
-            self.assertFalse(api.ready()['automaticUpdate'])
+            self.assertTrue(api.ready()['checkForUpdates'])
+            self.assertEqual(api.bootstrap()['updateWarning'], 'startup failed')
             api._update_token = 'b' * 32
             self.assertNotIn('updateWarning', api.bootstrap())
-            self.assertFalse(api.ready()['automaticUpdate'])
+            self.assertFalse(api.ready()['checkForUpdates'])
             self.assertFalse((self.paths.updates / 'last_failure.txt').exists())
+
+    def test_update_view_only_restores_in_matching_update_process(self):
+        api = main.DesktopApi(self.paths)
+        token = 'b' * 32
+        plan = self.paths.updates / (token + '.json')
+        view = {'view': 'monthly', 'date': '2024-02-29'}
+        record = {'token': token, 'version': VERSION, 'scheduleView': view}
+        atomic_bytes(plan, json.dumps(record).encode())
+        self.assertNotIn('updateView', api.bootstrap())
+        api._update_token = token
+        self.assertEqual(api.bootstrap()['updateView'], view)
+        for invalid in ({}, {**record, 'version': '1.0.0'}, {**record, 'token': 'a' * 32},
+                        {**record, 'scheduleView': {'view': 'monthly', 'date': '2025-02-29'}},
+                        {**record, 'scheduleView': {'view': 'other', 'date': '2024-02-29'}}):
+            atomic_bytes(plan, json.dumps(invalid).encode())
+            self.assertIsNone(api.bootstrap()['updateView'])
+        atomic_bytes(plan, b'broken metadata')
+        self.assertIsNone(api.bootstrap()['updateView'])
+        self.assertFalse(api.bootstrap()['readOnly'])
 
     def prepare_desktop_archive(self):
         self.paths.ensure_output()

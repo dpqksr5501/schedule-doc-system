@@ -149,14 +149,30 @@ def attach_ui(window, api, root, preserve=False):
           result.success = result.success && result.artwork.every(Boolean);
           const ready = await api.ready();
           result.receiptVersions = (ready.receipt || []).map(note => note.version);
+          const dateInput = document.getElementById('selectedDate');
+          const viewDeadline = Date.now() + 10000;
+          while (!dateInput.value && Date.now() < viewDeadline) await new Promise(resolve => setTimeout(resolve, 50));
+          result.scheduleView = {view: document.querySelector('#viewNav [aria-current="page"]')?.dataset.view, date: dateInput.value};
+          result.localDate = window.ScheduleCore.today();
+          result.privateNotesOff = !document.getElementById('includeNotes').checked && !document.getElementById('includeAnnotation').checked;
           if (PRESERVE_EXISTING && result.receiptVersions.length) {
             const deadline = Date.now() + 10000;
             const dialog = document.getElementById('utilityDialog');
             while (!dialog.open && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
             result.receiptShown = dialog.open && document.getElementById('utilityTitle').textContent.includes('업데이트했습니다') &&
               document.getElementById('utilityBody').textContent.includes(info.version);
-            if (result.receiptShown) dialog.querySelector('[data-close]').click();
-            result.success = result.success && result.receiptShown;
+            if (result.receiptShown) {
+              dialog.querySelector('[data-close]').click();
+              const acknowledgeDeadline = Date.now() + 10000;
+              while (Date.now() < acknowledgeDeadline) {
+                if (!(await api.ready()).receipt?.length) {
+                  result.receiptAcknowledged = true;
+                  break;
+                }
+                await new Promise(resolve => setTimeout(resolve, 50));
+              }
+            }
+            result.success = result.success && result.receiptShown && result.receiptAcknowledged;
           }
           result.success = result.success && ready.success;
           const editing = await api.set_editing(false);

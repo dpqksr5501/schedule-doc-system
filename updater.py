@@ -13,7 +13,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from app_info import VERSION, ASSET_NAME, PUBLIC_EXE_NAME, INSTALLED_EXE_NAME, REPO_OWNER, REPO_NAME
-from storage import atomic_bytes, atomic_replace
+from schedule_domain import valid_date
+from storage import atomic_bytes, atomic_replace, encode
 from native_workers import self_command, independent_environment
 
 CURRENT_VERSION = VERSION
@@ -22,6 +23,7 @@ GITHUB_API_URL = f'https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/release
 MAX_DOWNLOAD = 250 * 1024 * 1024
 _UPDATE_LOCK = threading.Lock()
 _STABLE = re.compile(r'v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+_DIGEST = re.compile(r'sha256:[0-9a-fA-F]{64}')
 
 
 def get_current_version():
@@ -91,7 +93,7 @@ def _fetch_release():
             raise ValueError('업데이트 파일의 출처가 올바르지 않습니다.')
         if type(asset.get('size')) is not int or not 1024 <= asset['size'] <= MAX_DOWNLOAD:
             raise ValueError('업데이트 파일 크기가 올바르지 않습니다.')
-        if not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', asset.get('digest') or ''):
+        if not _DIGEST.fullmatch(asset.get('digest') or ''):
             asset = None  # Missing digest: show release, but do not execute an unverifiable file.
     return version, data.get('body') or '', asset
 
@@ -102,7 +104,7 @@ def check_for_updates():
         version, notes, asset = _fetch_release()
         return {**base, 'success': True, 'hasUpdate': _is_newer_version(version, VERSION),
                 'latestVersion': version, 'releaseNotes': str(notes)[:12000],
-                'canApply': asset is not None,
+                'canApply': asset is not None, 'releaseDigest': asset['digest'].lower() if asset else None,
                 'message': '' if asset else '검증 가능한 실행 파일이 아직 없습니다. 현재 버전은 계속 사용할 수 있습니다.'}
     except urllib.error.HTTPError as error:
         return {**base, 'success': False, 'message': '배포 정보를 아직 찾지 못했습니다.' if error.code == 404 else
@@ -152,27 +154,56 @@ def _download(asset, target):
             staged.unlink()
 
 
-def prepare_update(paths):
+def _schedule_view(value):
+    if not isinstance(value, dict) or value.get('view') not in ('daily', 'weekly', 'monthly', 'list'):
+        raise ValueError('일정표 화면 정보가 올바르지 않습니다.')
+    return {'view': value['view'], 'date': valid_date(value.get('date'))}
+
+
+def read_update_view(paths, token):
+    if not token or not re.fullmatch(r'[0-9a-f]{32}', token):
+        return None
+    try:
+        with (paths.updates / (token + '.json')).open('rb') as stream:
+            content = stream.read(8193)
+        if len(content) > 8192:
+            return None
+        data = json.loads(content)
+        if isinstance(data, dict) and data.get('token') == token and data.get('version') == VERSION:
+            return _schedule_view(data.get('scheduleView'))
+    except (OSError, ValueError, RecursionError):
+        pass  # Older plans and unreadable view metadata use the normal startup view.
+    return None
+
+
+def prepare_update(paths, expected_version, expected_digest, schedule_view, snapshot):
     if os.name != 'nt' or not getattr(sys, 'frozen', False):
         return {'success': False, 'message': '배포된 Windows 실행 파일에서만 업데이트할 수 있습니다.'}
     if not _UPDATE_LOCK.acquire(blocking=False):
         return {'success': False, 'message': '이미 업데이트를 준비하고 있습니다.'}
     try:
+        if not _is_newer_version(expected_version, VERSION) or not isinstance(expected_digest, str) or not _DIGEST.fullmatch(expected_digest):
+            raise ValueError('확인한 업데이트를 선택한 뒤 다시 시도해 주세요.')
+        schedule_view = _schedule_view(schedule_view)
         version, _, asset = _fetch_release()
-        if not _is_newer_version(version, VERSION) or asset is None:
-            raise ValueError('검증된 새 정식 버전이 없습니다.')
-        target = paths.installation / 'versions' / version / INSTALLED_EXE_NAME
-        _download(asset, target)
+        if version != expected_version or asset is None or asset['digest'].lower() != expected_digest.lower():
+            return {'success': False, 'refreshRequired': True,
+                    'message': '배포 파일이 변경되었습니다. 새 버전을 다시 확인해 주세요.'}
         from installation import verified_launcher, active_installation
         installed = active_installation(paths)
         if not installed or installed[0] != VERSION:
             raise ValueError('현재 설치 정보를 확인한 뒤 업데이트해 주세요.')
+        launcher = verified_launcher(paths)
+        target = paths.installation / 'versions' / version / INSTALLED_EXE_NAME
+        _download(asset, target)
+        if snapshot['revision']:
+            atomic_bytes(paths.backups / 'before-update.json', encode(snapshot))
         token = uuid.uuid4().hex
         plan = paths.updates / (token + '.json')
         atomic_bytes(plan, json.dumps({'token': token, 'version': version, 'target': str(target),
                                      'previous': str(installed[1]), 'digest': asset['digest'],
-                                     'size': asset['size']}).encode('utf-8'))
-        subprocess.Popen([str(verified_launcher(paths)), '--apply-update', token], env=independent_environment(),
+                                     'size': asset['size'], 'scheduleView': schedule_view}).encode('utf-8'))
+        subprocess.Popen([str(launcher), '--apply-update', token], env=independent_environment(),
                          creationflags=subprocess.CREATE_NO_WINDOW)
         return {'success': True, 'message': '검증된 새 버전을 시작합니다. 기존 버전은 복구용으로 보관합니다.'}
     except Exception as error:

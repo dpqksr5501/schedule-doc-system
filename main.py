@@ -73,6 +73,8 @@ class DesktopApi:
         try:
             result['snapshot'] = self._store.load()
             result['recovery'] = self._store.recovery
+            if self._update_token:
+                result['updateView'] = updater.read_update_view(self._paths, self._update_token)
         except Exception as error:
             kind = 'version' if isinstance(error, UnsupportedSchemaError) else 'access' if isinstance(error, OSError) else 'restore'
             result.update(snapshot=empty_snapshot(), readOnly=True, recoveryKind=kind, recoveryError=str(error))
@@ -132,9 +134,8 @@ class DesktopApi:
                     receipt = updater.release_receipt(self._paths, previous_version)
                 except (OSError, ValueError):
                     logging.warning('Update history unavailable', exc_info=True)
-            return {'success': True, 'receipt': receipt, 'automaticUpdate': bool(getattr(sys, 'frozen', False)
-                    and not self._update_token and not getattr(self, '_test_mode', False)
-                    and not (self._paths.updates / 'last_failure.txt').exists())}
+            return {'success': True, 'receipt': receipt, 'checkForUpdates': bool(getattr(sys, 'frozen', False)
+                    and not self._update_token and not getattr(self, '_test_mode', False))}
         except Exception as error:
             return self._failure(error)
 
@@ -346,16 +347,16 @@ class DesktopApi:
         except OSError as error:
             return self._failure(error)
 
-    def apply_update(self):
+    def apply_update(self, version=None, digest=None, schedule_view=None):
         with self._lock:
             if self._busy or self._editing:
                 return {'success': False, 'message': '현재 작업이 끝난 뒤 업데이트해 주세요.'}
             try:
-                self._store.load()
+                snapshot = self._store.load()
             except (OSError, ValueError):
                 return {'success': False, 'message': '일정 데이터를 먼저 복원한 뒤 업데이트해 주세요. 원본과 백업은 유지됩니다.'}
             self._busy = True
-        result = updater.prepare_update(self._paths)
+        result = updater.prepare_update(self._paths, version, digest, schedule_view, snapshot)
         if result['success'] and self._window is not None:
             def close_later():
                 time.sleep(1)

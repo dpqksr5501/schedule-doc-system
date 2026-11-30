@@ -30,7 +30,9 @@ def digest(path):
 
 
 def run(previous, current, root, scenario, entry_name=ASSET_NAME,
-        shortcut_name='군수실 일정 관리.lnk', monitor='legacy'):
+        shortcut_name='군수실 일정 관리.lnk', monitor='legacy', restore_view=False, published=False):
+    if published and (monitor != 'fixed' or scenario != 'valid' or restore_view):
+        raise ValueError('공개 배포 확인에는 정상 데이터와 고정 실행기 모드를 사용하세요.')
     previous, current, root = previous.resolve(), current.resolve(), root.resolve()
     root.mkdir(parents=True, exist_ok=False)
     paths = AppPaths.isolated(root)
@@ -75,10 +77,14 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
                  and path.name not in ('사용설명서.txt', '먼저_읽어주세요.html', '처음사용_5분안내.html')}
     token = 'a' * 32
     target = paths.installation / 'versions' / VERSION / (INSTALLED_EXE_NAME if monitor == 'fixed' else ASSET_NAME)
-    atomic_copy(current, target)
+    if not published:
+        atomic_copy(current, target)
     plan = dict(token=token, version=VERSION, target=str(target), previous=str(desktop_entry),
-                size=target.stat().st_size, digest='sha256:' + digest(target))
-    atomic_bytes(paths.updates / (token + '.json'), json.dumps(plan).encode())
+                size=current.stat().st_size, digest='sha256:' + digest(current))
+    if restore_view:
+        plan['scheduleView'] = {'view': 'monthly', 'date': '2024-02-29'}
+    if not published:
+        atomic_bytes(paths.updates / (token + '.json'), json.dumps(plan).encode())
     # Execute the exact code object shipped in the old executable, not a rewrite.
     archive = CArchiveReader(str(previous))
     pyz = archive.open_embedded_archive('PYZ.pyz')
@@ -110,11 +116,28 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
         old_active['sha256'] = digest(old_active['executable'])
         atomic_bytes(paths.installation / 'active.json', json.dumps(old_active).encode())
         old_record = (paths.installation / 'active.json').read_bytes()
-        plan['previous'] = old_active['executable']
-        atomic_bytes(paths.updates / (token + '.json'), json.dumps(plan).encode())
-        process = subprocess.run([str(verified_launcher(paths)), '--apply-update-probe', str(root), token],
-                                 timeout=110, env=independent_environment(), creationflags=flags)
-        status = process.returncode
+        launcher = str(verified_launcher(paths))
+        if published:
+            legacy.VERSION = old_active['version']
+            legacy.sys.frozen = True
+            release = legacy.check_for_updates()
+            assert release['success'] and release['hasUpdate'] and release['canApply'] and release['latestVersion'] == VERSION, release
+            def start_published(arguments, **kwargs):
+                assert arguments[:2] == [launcher, '--apply-update']
+                child = subprocess.Popen([launcher, '--apply-update-probe', str(root), arguments[2]], **kwargs)
+                children.append(child)
+                return child
+            legacy.subprocess.Popen = start_published
+            result = legacy.prepare_update(paths)
+            assert result['success'] and len(children) == 1, result
+            assert digest(target) == digest(current), 'Downloaded EXE differs from the public release asset'
+            status = children[0].wait(timeout=110)
+        else:
+            plan['previous'] = old_active['executable']
+            atomic_bytes(paths.updates / (token + '.json'), json.dumps(plan).encode())
+            process = subprocess.run([launcher, '--apply-update-probe', str(root), token],
+                                     timeout=110, env=independent_environment(), creationflags=flags)
+            status = process.returncode
         if (root / 'monitor-rollback.json').exists():
             rollbacks.append(json.loads((root / 'monitor-rollback.json').read_text('utf-8')))
     for child in children:
@@ -136,6 +159,8 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
         report = json.loads((root / 'ui-smoke-result.json').read_text('utf-8'))
         assert report['success'] and report['activationVerified'] and report['version'] == VERSION
         assert report['receiptShown'] and VERSION in report['receiptVersions']
+        assert report['scheduleView'] == plan.get('scheduleView', {'view': 'daily', 'date': report['localDate']})
+        assert report['privateNotesOff'], 'Private output options must start disabled'
         if scenario == 'valid':
             assert paths.database.read_bytes() == original_data, 'Existing data changed'
             assert report['snapshot'] == parse_snapshot(original_data.decode('utf-8-sig')), 'Loaded schedule or memo differs'
@@ -164,6 +189,7 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
         reopened = json.loads((root / 'ui-smoke-result.json').read_text('utf-8'))
         assert reopened['success'] and reopened['installedLaunch'] and reopened['version'] == VERSION
         assert not reopened['receiptVersions'], 'Acknowledged receipt appeared again'
+        assert reopened['scheduleView'] == {'view': 'daily', 'date': reopened['localDate']}
         assert json.loads((root / 'launcher-result.json').read_text('utf-8'))['selectedVersion'] == VERSION
         # Rename the surviving shortcut again: the app must keep it without creating another icon.
         renamed_again = paths.desktop / '사용자가 다시 바꾼 이름.lnk'
@@ -194,7 +220,8 @@ def run(previous, current, root, scenario, entry_name=ASSET_NAME,
                   legacyExecutableSha256=digest(previous), newExecutableSha256=digest(current),
                   preservedDocuments=len(preserved), preservedDataFiles=len(preserved_data),
                   entryName=entry_name, shortcutName=shortcut_name, monitor=monitor,
-                  testedReopen=scenario != 'corrupt')
+                  testedReopen=scenario != 'corrupt', testedScheduleResume=restore_view and scenario != 'corrupt',
+                  usedPublishedDownload=published)
     atomic_bytes(root / 'in-app-update-result.json', json.dumps(result, indent=2).encode())
     print(json.dumps(result, indent=2), flush=True)
 
@@ -208,5 +235,8 @@ if __name__ == '__main__':
     parser.add_argument('--entry-name', default=ASSET_NAME)
     parser.add_argument('--shortcut-name', default='군수실 일정 관리.lnk')
     parser.add_argument('--monitor', choices=('legacy','fixed'), default='legacy')
+    parser.add_argument('--restore-view', action='store_true')
+    parser.add_argument('--published', action='store_true', help='Download using the old executable’s updater and the public release API')
     args = parser.parse_args()
-    run(args.previous_exe, args.current_exe, args.root, args.scenario, args.entry_name, args.shortcut_name, args.monitor)
+    run(args.previous_exe, args.current_exe, args.root, args.scenario, args.entry_name, args.shortcut_name,
+        args.monitor, args.restore_view, args.published)

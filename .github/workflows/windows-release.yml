@@ -72,8 +72,13 @@ jobs:
           $previous = Join-Path $env:RUNNER_TEMP 'gunsu-v222'
           gh release download v2.2.2 --repo '${{ github.repository }}' --pattern GunsuSchedule.exe --dir $previous
           if ($LASTEXITCODE -ne 0) { throw 'v2.2.2 배포 파일 다운로드 실패' }
-          python -X utf8 tools/verify_in_app_update.py --previous-exe (Join-Path $previous 'GunsuSchedule.exe') --current-exe '.\dist\군수실 일정 관리 설치.exe' --root (Join-Path $env:RUNNER_TEMP 'gunsu-update-v222') --scenario valid --monitor fixed
+          python -X utf8 tools/verify_in_app_update.py --previous-exe (Join-Path $previous 'GunsuSchedule.exe') --current-exe '.\dist\군수실 일정 관리 설치.exe' --root (Join-Path $env:RUNNER_TEMP 'gunsu-update-v222') --scenario valid --monitor fixed --restore-view
           if ($LASTEXITCODE -ne 0) { throw 'v2.2.2 업데이트 및 변경 내역 검사 실패' }
+          $previous = Join-Path $env:RUNNER_TEMP 'gunsu-v230'
+          gh release download v2.3.0 --repo '${{ github.repository }}' --pattern GunsuSchedule.exe --dir $previous
+          if ($LASTEXITCODE -ne 0) { throw 'v2.3.0 배포 파일 다운로드 실패' }
+          python -X utf8 tools/verify_in_app_update.py --previous-exe (Join-Path $previous 'GunsuSchedule.exe') --current-exe '.\dist\군수실 일정 관리 설치.exe' --root (Join-Path $env:RUNNER_TEMP 'gunsu-update-v230') --scenario valid --monitor fixed
+          if ($LASTEXITCODE -ne 0) { throw 'v2.3.0 앱 내 업데이트 검사 실패' }
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
